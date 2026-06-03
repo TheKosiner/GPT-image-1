@@ -1,12 +1,14 @@
 """
-Generator Obrazow Gry - GUI
-Interfejs graficzny do generowania obrazow przez GPT Image 1
+AI Batch Image Generator — GUI
+Batch-generate images using OpenAI's GPT Image 1 model.
 """
 
 import base64
 import io
 import json
 import os
+import platform
+import subprocess
 import sys
 import threading
 import time
@@ -19,17 +21,17 @@ import customtkinter as ctk
 try:
     from openai import OpenAI
 except ImportError:
-    messagebox.showerror("Brak biblioteki", "Uruchom: pip install openai")
+    messagebox.showerror("Missing library", "Run: pip install openai")
     sys.exit(1)
 
 try:
     from PIL import Image, ImageTk
 except ImportError:
-    messagebox.showerror("Brak biblioteki", "Uruchom: pip install Pillow")
+    messagebox.showerror("Missing library", "Run: pip install Pillow")
     sys.exit(1)
 
 
-# ─── KONFIGURACJA ────────────────────────────────────────────────────────────
+# ─── CONFIGURATION ───────────────────────────────────────────────────────────
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -46,126 +48,160 @@ STYLE_PRESETS = {
         "isolated on transparent-like dark background"
     ),
     "Cartoon": (
-        "cartoon game character, vibrant colors, clean outlines, "
-        "stylized 2D art, consistent game art style, "
-        "game asset, isolated on white background"
+        "cartoon style, vibrant colors, clean outlines, "
+        "stylized 2D art, consistent art style, "
+        "isolated on white background"
     ),
     "Anime": (
-        "anime style game character, detailed shading, "
+        "anime style, detailed shading, "
         "consistent anime art style, high quality, "
-        "game asset, isolated on plain background"
+        "isolated on plain background"
     ),
-    "Wlasny": "",
+    "Realistic": (
+        "photorealistic, highly detailed, professional quality, "
+        "studio lighting, sharp focus, isolated on clean background"
+    ),
+    "Watercolor": (
+        "watercolor painting, soft edges, artistic brush strokes, "
+        "vibrant yet subtle colors, white background"
+    ),
+    "Isometric": (
+        "isometric 3D game art, clean lines, "
+        "consistent top-left lighting, game asset style, "
+        "isolated on plain background"
+    ),
+    "3D Render": (
+        "3D rendered, physically based rendering, "
+        "studio lighting, smooth surfaces, clean background"
+    ),
+    "Custom": "",
 }
 
 PROMPT_TEMPLATES = {
-    "Przeciwnik": (
-        "{styl}, enemy creature called '{nazwa}', menacing and threatening, "
+    "Enemy": (
+        "{style}, enemy creature called '{name}', menacing and threatening, "
         "full body view, centered composition, suitable for enemy in RPG game"
     ),
     "Item": (
-        "{styl}, game item '{nazwa}', iconic and clear, "
-        "centered composition, suitable for inventory icon in RPG game"
+        "{style}, game item '{name}', iconic and clear, "
+        "centered composition, suitable for inventory icon"
     ),
     "Boss": (
-        "{styl}, massive boss enemy called '{nazwa}', extremely detailed, "
+        "{style}, massive boss enemy called '{name}', extremely detailed, "
         "imposing and powerful, full body view, centered composition, "
-        "boss monster for RPG game"
+        "boss monster"
     ),
     "NPC": (
-        "{styl}, NPC character called '{nazwa}', friendly or neutral expression, "
-        "full body view, centered composition, RPG game character"
+        "{style}, NPC character called '{name}', friendly or neutral expression, "
+        "full body view, centered composition, character design"
     ),
+    "Character": (
+        "{style}, character called '{name}', "
+        "full body view, centered composition, detailed character design"
+    ),
+    "Environment": (
+        "{style}, environment scene '{name}', "
+        "wide atmospheric composition, detailed background art"
+    ),
+    "UI Element": (
+        "{style}, UI element '{name}', "
+        "clean design, interface style, icon or button"
+    ),
+    "Custom": "{style}, '{name}'",
 }
 
-KOSZT = {"low": 0.011, "medium": 0.042, "high": 0.167}
+COST_TABLE = {"low": 0.011, "medium": 0.042, "high": 0.167}
+
+DEFAULT_NAMES = (
+    "# Enter names — one per line\n"
+    "# Lines starting with # are ignored\n"
+    "# You can add a description after  #  (two spaces + hash)\n\n"
+    "Fire Dragon\n"
+    "Skeleton Archer\n"
+    "Magic Sword  # glowing blue blade, ornate hilt\n"
+    "Forest Goblin\n"
+)
 
 
-# ─── APLIKACJA ───────────────────────────────────────────────────────────────
+# ─── APPLICATION ─────────────────────────────────────────────────────────────
 
 class GeneratorApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("Generator Obrazow Gry  —  GPT Image 1")
+        self.title("AI Batch Image Generator  —  GPT Image 1")
         self.geometry("1150x860")
         self.minsize(950, 700)
-        self.generowanie_aktywne = False
+        self.generation_active = False
         self._stop_flag = False
         self._ref_image_path: Path | None = None
-        self._ref_photo = None  # trzymamy referencję żeby GC nie usunął
+        self._ref_photo = None
         self._build_ui()
-        self._aktualizuj_koszt()
+        self._update_cost()
         self._sync_template_editor()
 
-    # ── BUDOWANIE UI ──────────────────────────────────────────────────────────
+    # ── UI BUILD ──────────────────────────────────────────────────────────────
 
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=3)
         self.grid_columnconfigure(1, weight=2)
         self.grid_rowconfigure(0, weight=1)
-        self._build_lewa_kolumna()
-        self._build_prawa_kolumna()
+        self._build_left_panel()
+        self._build_right_panel()
 
-    def _build_lewa_kolumna(self):
-        lewa = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
-        lewa.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=12)
-        lewa.grid_rowconfigure(1, weight=2)  # lista
-        lewa.grid_rowconfigure(4, weight=3)  # log
-        lewa.grid_columnconfigure(0, weight=1)
+    def _build_left_panel(self):
+        left = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(12, 6), pady=12)
+        left.grid_rowconfigure(1, weight=2)
+        left.grid_rowconfigure(4, weight=3)
+        left.grid_columnconfigure(0, weight=1)
 
-        # ── Klucz API ──
-        api_frame = ctk.CTkFrame(lewa)
+        # ── API Key ──
+        api_frame = ctk.CTkFrame(left)
         api_frame.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         api_frame.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(api_frame, text="OpenAI API Key:", width=120, anchor="w"
+        ctk.CTkLabel(api_frame, text="OpenAI API Key:", width=130, anchor="w"
                      ).grid(row=0, column=0, padx=(12, 6), pady=10)
         self.api_key_var = ctk.StringVar(value=os.environ.get("OPENAI_API_KEY", ""))
         self.api_entry = ctk.CTkEntry(api_frame, textvariable=self.api_key_var,
                                       placeholder_text="sk-proj-...", show="*")
         self.api_entry.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=10)
-        self.pokaz_key_btn = ctk.CTkButton(api_frame, text="Pokaz", width=60,
-                                           command=self._toggle_api_key)
-        self.pokaz_key_btn.grid(row=0, column=2, padx=(0, 12), pady=10)
+        self.show_key_btn = ctk.CTkButton(api_frame, text="Show", width=60,
+                                          command=self._toggle_api_key)
+        self.show_key_btn.grid(row=0, column=2, padx=(0, 12), pady=10)
 
-        # ── Lista nazw ──
-        lista_frame = ctk.CTkFrame(lewa)
-        lista_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
-        lista_frame.grid_rowconfigure(1, weight=1)
-        lista_frame.grid_columnconfigure(0, weight=1)
+        # ── Name list ──
+        list_frame = ctk.CTkFrame(left)
+        list_frame.grid(row=1, column=0, sticky="nsew", pady=(0, 8))
+        list_frame.grid_rowconfigure(1, weight=1)
+        list_frame.grid_columnconfigure(0, weight=1)
 
-        naglowek = ctk.CTkFrame(lista_frame, fg_color="transparent")
-        naglowek.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
-        naglowek.grid_columnconfigure(0, weight=1)
+        list_header = ctk.CTkFrame(list_frame, fg_color="transparent")
+        list_header.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        list_header.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(naglowek, text="Lista nazw",
+        ctk.CTkLabel(list_header, text="Name List",
                      font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
                      ).grid(row=0, column=0, sticky="w")
 
-        btn_frame = ctk.CTkFrame(naglowek, fg_color="transparent")
+        btn_frame = ctk.CTkFrame(list_header, fg_color="transparent")
         btn_frame.grid(row=0, column=1)
-        ctk.CTkButton(btn_frame, text="Wczytaj TXT", width=100, height=28,
-                      command=self._wczytaj_txt).pack(side="left", padx=2)
-        ctk.CTkButton(btn_frame, text="Wczytaj JSON", width=100, height=28,
-                      command=self._wczytaj_json).pack(side="left", padx=2)
-        ctk.CTkButton(btn_frame, text="Wyczysc", width=80, height=28,
+        ctk.CTkButton(btn_frame, text="Load TXT", width=90, height=28,
+                      command=self._load_txt).pack(side="left", padx=2)
+        ctk.CTkButton(btn_frame, text="Load JSON", width=90, height=28,
+                      command=self._load_json).pack(side="left", padx=2)
+        ctk.CTkButton(btn_frame, text="Clear", width=70, height=28,
                       fg_color="#c0392b", hover_color="#922b21",
-                      command=self._wyczysc_liste).pack(side="left", padx=2)
+                      command=self._clear_list).pack(side="left", padx=2)
 
-        self.lista_text = ctk.CTkTextbox(
-            lista_frame, font=ctk.CTkFont(family="Consolas", size=13))
-        self.lista_text.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 10))
-        self.lista_text.insert("0.0",
-            "# Wpisz nazwy — jedna per linia\n"
-            "# Linie z # sa ignorowane\n\n"
-            "Goblin Wojownik\n"
-            "Szkielet Lukarz\n"
-            "Smok Ognia\n"
-        )
-        self.lista_text.bind("<KeyRelease>", lambda e: self._aktualizuj_koszt())
+        self.list_text = ctk.CTkTextbox(
+            list_frame, font=ctk.CTkFont(family="Consolas", size=13))
+        self.list_text.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 10))
+        self.list_text.insert("0.0", DEFAULT_NAMES)
+        self.list_text.bind("<KeyRelease>", lambda e: self._update_cost())
 
-        # ── Edytor promptu ──
-        prompt_frame = ctk.CTkFrame(lewa)
+        # ── Prompt editor ──
+        prompt_frame = ctk.CTkFrame(left)
         prompt_frame.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         prompt_frame.grid_columnconfigure(0, weight=1)
 
@@ -177,16 +213,16 @@ class GeneratorApp(ctk.CTk):
                      font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
                      ).grid(row=0, column=0, sticky="w")
 
-        self.wlasny_prompt_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(ph, text="Własny prompt (omija templaty)",
-                        variable=self.wlasny_prompt_var,
-                        command=self._przelacz_tryb_promptu
+        self.custom_prompt_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(ph, text="Custom prompt (bypasses templates)",
+                        variable=self.custom_prompt_var,
+                        command=self._toggle_custom_prompt
                         ).grid(row=0, column=1, padx=(8, 0))
 
         self.prompt_info = ctk.CTkLabel(
             prompt_frame,
-            text="Edytujesz template dla wybranego typu. "
-                 "{nazwa} = nazwa z listy,  {styl} = preset stylu.",
+            text="Editing template for selected type. "
+                 "{name} = item name from list,  {style} = style preset.",
             font=ctk.CTkFont(size=11), text_color="gray", anchor="w", wraplength=480
         )
         self.prompt_info.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 4))
@@ -198,113 +234,108 @@ class GeneratorApp(ctk.CTk):
         pb = ctk.CTkFrame(prompt_frame, fg_color="transparent")
         pb.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 10))
 
-        self.zapisz_template_btn = ctk.CTkButton(
-            pb, text="Zapisz template", width=130, height=28,
-            command=self._zapisz_template)
-        self.zapisz_template_btn.pack(side="left", padx=(0, 6))
+        self.save_template_btn = ctk.CTkButton(
+            pb, text="Save template", width=120, height=28,
+            command=self._save_template)
+        self.save_template_btn.pack(side="left", padx=(0, 6))
 
         self.reset_template_btn = ctk.CTkButton(
-            pb, text="Resetuj do domyślnego", width=160, height=28,
+            pb, text="Reset to default", width=130, height=28,
             fg_color="#7f8c8d", hover_color="#626567",
             command=self._reset_template)
         self.reset_template_btn.pack(side="left", padx=(0, 6))
 
-        ctk.CTkLabel(pb, text="Styl extra:", anchor="w").pack(side="left", padx=(12, 4))
-        self.styl_extra_var = ctk.StringVar()
-        ctk.CTkEntry(pb, textvariable=self.styl_extra_var,
-                     placeholder_text="np. top-down, no background...", width=200
+        ctk.CTkLabel(pb, text="Extra style:", anchor="w").pack(side="left", padx=(12, 4))
+        self.style_extra_var = ctk.StringVar()
+        ctk.CTkEntry(pb, textvariable=self.style_extra_var,
+                     placeholder_text="e.g. top-down, no background, flat shading...", width=200
                      ).pack(side="left", fill="x", expand=True)
 
-        # ── Obraz referencyjny ──
-        ref_frame = ctk.CTkFrame(lewa)
+        # ── Reference image ──
+        ref_frame = ctk.CTkFrame(left)
         ref_frame.grid(row=3, column=0, sticky="ew", pady=(0, 8))
         ref_frame.grid_columnconfigure(0, weight=1)
 
-        # Nagłówek z checkboxem
         rh = ctk.CTkFrame(ref_frame, fg_color="transparent")
         rh.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
         rh.grid_columnconfigure(1, weight=1)
 
-        self.ref_aktywny_var = ctk.BooleanVar(value=False)
+        self.ref_active_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
-            rh, text="Styl na podstawie obrazu referencyjnego",
+            rh, text="Style from reference image",
             font=ctk.CTkFont(size=14, weight="bold"),
-            variable=self.ref_aktywny_var,
-            command=self._przelacz_ref
+            variable=self.ref_active_var,
+            command=self._toggle_ref
         ).grid(row=0, column=0, sticky="w")
 
         self.ref_badge = ctk.CTkLabel(
-            rh, text="WYŁĄCZONE", font=ctk.CTkFont(size=11, weight="bold"),
+            rh, text="DISABLED", font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#7f8c8d"
         )
         self.ref_badge.grid(row=0, column=1, sticky="e")
 
         ctk.CTkLabel(
             ref_frame,
-            text="Model dopasuje styl, kolorystykę i klimat do podanego obrazu.\n"
-                 "Użyj istniejącego assetu ze swojej gry jako wzorca.",
+            text="The model will match style, color palette and atmosphere of the reference image.\n"
+                 "Use an existing asset from your project as a visual template.",
             font=ctk.CTkFont(size=11), text_color="gray", anchor="w", wraplength=480
         ).grid(row=1, column=0, sticky="w", padx=12, pady=(0, 6))
 
-        # Zawartość ref — podgląd + kontrolki
         ref_body = ctk.CTkFrame(ref_frame, fg_color="transparent")
         ref_body.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
         ref_body.grid_columnconfigure(1, weight=1)
 
-        # Miniatura podglądu
-        self.ref_podglad_frame = ctk.CTkFrame(
+        self.ref_preview_frame = ctk.CTkFrame(
             ref_body, width=90, height=90, fg_color="#1e1e1e", corner_radius=8)
-        self.ref_podglad_frame.grid(row=0, column=0, padx=(0, 12), sticky="n")
-        self.ref_podglad_frame.grid_propagate(False)
-        self.ref_podglad_label = ctk.CTkLabel(
-            self.ref_podglad_frame, text="Brak\nobrazu",
+        self.ref_preview_frame.grid(row=0, column=0, padx=(0, 12), sticky="n")
+        self.ref_preview_frame.grid_propagate(False)
+        self.ref_preview_label = ctk.CTkLabel(
+            self.ref_preview_frame, text="No\nimage",
             text_color="#555", font=ctk.CTkFont(size=11))
-        self.ref_podglad_label.place(relx=0.5, rely=0.5, anchor="center")
+        self.ref_preview_label.place(relx=0.5, rely=0.5, anchor="center")
 
-        # Prawa część — ścieżka + przyciski + suwak
         ref_ctrl = ctk.CTkFrame(ref_body, fg_color="transparent")
         ref_ctrl.grid(row=0, column=1, sticky="ew")
         ref_ctrl.grid_columnconfigure(0, weight=1)
 
-        self.ref_sciezka_var = ctk.StringVar(value="")
+        self.ref_path_var = ctk.StringVar(value="")
         self.ref_entry = ctk.CTkEntry(
-            ref_ctrl, textvariable=self.ref_sciezka_var,
-            placeholder_text="Ścieżka do obrazu referencyjnego...",
+            ref_ctrl, textvariable=self.ref_path_var,
+            placeholder_text="Path to reference image...",
             state="disabled")
         self.ref_entry.grid(row=0, column=0, sticky="ew", pady=(0, 6))
 
         ref_btns = ctk.CTkFrame(ref_ctrl, fg_color="transparent")
         ref_btns.grid(row=1, column=0, sticky="w", pady=(0, 8))
 
-        self.ref_wybierz_btn = ctk.CTkButton(
-            ref_btns, text="📂  Wybierz obraz...", width=150, height=30,
-            state="disabled", command=self._wybierz_ref_obraz)
-        self.ref_wybierz_btn.pack(side="left", padx=(0, 6))
+        self.ref_choose_btn = ctk.CTkButton(
+            ref_btns, text="Browse image...", width=140, height=30,
+            state="disabled", command=self._choose_ref_image)
+        self.ref_choose_btn.pack(side="left", padx=(0, 6))
 
-        self.ref_usun_btn = ctk.CTkButton(
-            ref_btns, text="Usuń", width=70, height=30,
+        self.ref_remove_btn = ctk.CTkButton(
+            ref_btns, text="Remove", width=70, height=30,
             fg_color="#7f8c8d", hover_color="#626567",
-            state="disabled", command=self._usun_ref_obraz)
-        self.ref_usun_btn.pack(side="left")
+            state="disabled", command=self._remove_ref_image)
+        self.ref_remove_btn.pack(side="left")
 
-        # Suwak siły stylu
-        sila_row = ctk.CTkFrame(ref_ctrl, fg_color="transparent")
-        sila_row.grid(row=2, column=0, sticky="ew")
-        sila_row.grid_columnconfigure(1, weight=1)
+        strength_row = ctk.CTkFrame(ref_ctrl, fg_color="transparent")
+        strength_row.grid(row=2, column=0, sticky="ew")
+        strength_row.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(sila_row, text="Siła stylu:", width=80, anchor="w"
+        ctk.CTkLabel(strength_row, text="Style strength:", width=100, anchor="w"
                      ).grid(row=0, column=0)
-        self.ref_sila_var = ctk.IntVar(value=60)
-        self.ref_sila_slider = ctk.CTkSlider(
-            sila_row, from_=10, to=100, variable=self.ref_sila_var,
+        self.ref_strength_var = ctk.IntVar(value=60)
+        self.ref_strength_slider = ctk.CTkSlider(
+            strength_row, from_=10, to=100, variable=self.ref_strength_var,
             number_of_steps=18, state="disabled",
-            command=self._ref_sila_zmiana)
-        self.ref_sila_slider.grid(row=0, column=1, sticky="ew", padx=(6, 8))
-        self.ref_sila_label = ctk.CTkLabel(sila_row, text="60%", width=38, anchor="w")
-        self.ref_sila_label.grid(row=0, column=2)
+            command=self._ref_strength_changed)
+        self.ref_strength_slider.grid(row=0, column=1, sticky="ew", padx=(6, 8))
+        self.ref_strength_label = ctk.CTkLabel(strength_row, text="60%", width=38, anchor="w")
+        self.ref_strength_label.grid(row=0, column=2)
 
         # ── Log ──
-        log_frame = ctk.CTkFrame(lewa)
+        log_frame = ctk.CTkFrame(left)
         log_frame.grid(row=4, column=0, sticky="nsew")
         log_frame.grid_rowconfigure(1, weight=1)
         log_frame.grid_columnconfigure(0, weight=1)
@@ -315,276 +346,286 @@ class GeneratorApp(ctk.CTk):
         ctk.CTkLabel(log_header, text="Log",
                      font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
                      ).grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(log_header, text="Wyczysc log", width=90, height=26,
-                      command=self._wyczysc_log).grid(row=0, column=1)
+        ctk.CTkButton(log_header, text="Clear log", width=80, height=26,
+                      command=self._clear_log).grid(row=0, column=1)
 
         self.log_text = ctk.CTkTextbox(
             log_frame, font=ctk.CTkFont(family="Consolas", size=12), state="disabled")
         self.log_text.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 10))
 
-    def _build_prawa_kolumna(self):
-        prawa = ctk.CTkScrollableFrame(self, corner_radius=0, fg_color="transparent")
-        prawa.grid(row=0, column=1, sticky="nsew", padx=(6, 12), pady=12)
-        prawa.grid_columnconfigure(0, weight=1)
+    def _build_right_panel(self):
+        right = ctk.CTkScrollableFrame(self, corner_radius=0, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 12), pady=12)
+        right.grid_columnconfigure(0, weight=1)
 
         row = 0
 
-        def sekcja(tekst, r):
-            ctk.CTkLabel(prawa, text=tekst, font=ctk.CTkFont(size=14, weight="bold"),
+        def section(label, r):
+            ctk.CTkLabel(right, text=label, font=ctk.CTkFont(size=14, weight="bold"),
                          anchor="w").grid(row=r, column=0, sticky="w", pady=(16, 4))
 
-        def wiersz(rodzic, etykieta, widget_fn, r, **kw):
-            ctk.CTkLabel(rodzic, text=etykieta, anchor="w", width=130
+        def labeled_row(parent, label, widget_fn, r, **kw):
+            ctk.CTkLabel(parent, text=label, anchor="w", width=140
                          ).grid(row=r, column=0, sticky="w", padx=(12, 4), pady=5)
-            w = widget_fn(rodzic, **kw)
+            w = widget_fn(parent, **kw)
             w.grid(row=r, column=1, sticky="ew", padx=(0, 12), pady=5)
             return w
 
-        sekcja("Ustawienia", row); row += 1
+        section("Settings", row); row += 1
 
-        ustaw_frame = ctk.CTkFrame(prawa)
-        ustaw_frame.grid(row=row, column=0, sticky="ew"); row += 1
-        ustaw_frame.grid_columnconfigure(1, weight=1)
+        settings_frame = ctk.CTkFrame(right)
+        settings_frame.grid(row=row, column=0, sticky="ew"); row += 1
+        settings_frame.grid_columnconfigure(1, weight=1)
 
-        self.typ_var = ctk.StringVar(value="Przeciwnik")
-        wiersz(ustaw_frame, "Typ:", lambda p, **kw: ctk.CTkOptionMenu(
-            p, variable=self.typ_var, values=list(PROMPT_TEMPLATES.keys()),
-            command=self._zmiana_typu, **kw), 0)
+        self.type_var = ctk.StringVar(value="Enemy")
+        labeled_row(settings_frame, "Asset type:", lambda p, **kw: ctk.CTkOptionMenu(
+            p, variable=self.type_var, values=list(PROMPT_TEMPLATES.keys()),
+            command=self._type_changed, **kw), 0)
 
         self.preset_var = ctk.StringVar(value="Dark Fantasy")
-        wiersz(ustaw_frame, "Styl:", lambda p, **kw: ctk.CTkOptionMenu(
+        labeled_row(settings_frame, "Style preset:", lambda p, **kw: ctk.CTkOptionMenu(
             p, variable=self.preset_var, values=list(STYLE_PRESETS.keys()),
-            command=self._zmiana_preset, **kw), 1)
+            command=self._preset_changed, **kw), 1)
 
-        self.rozmiar_var = ctk.StringVar(value="1024x1024")
-        wiersz(ustaw_frame, "Rozmiar:", lambda p, **kw: ctk.CTkOptionMenu(
-            p, variable=self.rozmiar_var,
+        self.size_var = ctk.StringVar(value="1024x1024")
+        labeled_row(settings_frame, "Image size:", lambda p, **kw: ctk.CTkOptionMenu(
+            p, variable=self.size_var,
             values=["1024x1024", "1024x1536", "1536x1024"], **kw), 2)
 
-        self.jakosc_var = ctk.StringVar(value="medium")
-        wiersz(ustaw_frame, "Jakość API:", lambda p, **kw: ctk.CTkOptionMenu(
-            p, variable=self.jakosc_var, values=["low", "medium", "high"],
-            command=lambda v: self._aktualizuj_koszt(), **kw), 3)
+        self.quality_var = ctk.StringVar(value="medium")
+        labeled_row(settings_frame, "API quality:", lambda p, **kw: ctk.CTkOptionMenu(
+            p, variable=self.quality_var, values=["low", "medium", "high"],
+            command=lambda v: self._update_cost(), **kw), 3)
 
-        # Jakość WebP
-        ctk.CTkLabel(ustaw_frame, text="Jakość WebP:", anchor="w", width=130
+        ctk.CTkLabel(settings_frame, text="WebP quality:", anchor="w", width=140
                      ).grid(row=4, column=0, sticky="w", padx=(12, 4), pady=5)
-        webp_row = ctk.CTkFrame(ustaw_frame, fg_color="transparent")
+        webp_row = ctk.CTkFrame(settings_frame, fg_color="transparent")
         webp_row.grid(row=4, column=1, sticky="ew", padx=(0, 12), pady=5)
         webp_row.grid_columnconfigure(0, weight=1)
         self.webp_var = ctk.IntVar(value=85)
         ctk.CTkSlider(webp_row, from_=50, to=100, variable=self.webp_var,
-                      number_of_steps=50, command=self._webp_zmiana
+                      number_of_steps=50, command=self._webp_quality_changed
                       ).grid(row=0, column=0, sticky="ew")
         self.webp_label = ctk.CTkLabel(webp_row, text="85", width=30, anchor="e")
         self.webp_label.grid(row=0, column=1, padx=(6, 0))
 
-        # Opóźnienie
-        ctk.CTkLabel(ustaw_frame, text="Opóźnienie (s):", anchor="w", width=130
+        ctk.CTkLabel(settings_frame, text="Delay between\nrequests (s):", anchor="w", width=140
                      ).grid(row=5, column=0, sticky="w", padx=(12, 4), pady=5)
-        self.opoznienie_var = ctk.DoubleVar(value=1.5)
-        ctk.CTkEntry(ustaw_frame, textvariable=self.opoznienie_var, width=80
+        self.delay_var = ctk.DoubleVar(value=1.5)
+        ctk.CTkEntry(settings_frame, textvariable=self.delay_var, width=80
                      ).grid(row=5, column=1, sticky="w", padx=(0, 12), pady=5)
 
-        self.pomij_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(ustaw_frame, text="Pomiń istniejące pliki",
-                        variable=self.pomij_var
+        self.skip_existing_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(settings_frame, text="Skip existing files",
+                        variable=self.skip_existing_var
                         ).grid(row=6, column=0, columnspan=2, sticky="w", padx=12, pady=8)
 
-        # ── Folder wyjściowy ──
-        sekcja("Folder wyjściowy", row); row += 1
+        # ── Output folder ──
+        section("Output Folder", row); row += 1
 
-        folder_frame = ctk.CTkFrame(prawa)
+        folder_frame = ctk.CTkFrame(right)
         folder_frame.grid(row=row, column=0, sticky="ew"); row += 1
         folder_frame.grid_columnconfigure(0, weight=1)
 
         self.folder_var = ctk.StringVar(value=str(Path.cwd() / "output"))
         ctk.CTkEntry(folder_frame, textvariable=self.folder_var
                      ).grid(row=0, column=0, sticky="ew", padx=(12, 6), pady=10)
-        ctk.CTkButton(folder_frame, text="Wybierz...", width=90,
-                      command=self._wybierz_folder
+        ctk.CTkButton(folder_frame, text="Browse...", width=80,
+                      command=self._choose_folder
                       ).grid(row=0, column=1, padx=(0, 12), pady=10)
 
-        # ── Koszt ──
-        sekcja("Szacowany koszt", row); row += 1
+        # ── Cost estimate ──
+        section("Estimated Cost", row); row += 1
 
-        koszt_frame = ctk.CTkFrame(prawa)
-        koszt_frame.grid(row=row, column=0, sticky="ew"); row += 1
-        self.koszt_label = ctk.CTkLabel(koszt_frame,
-            text="— pozycji  ×  $—  =  ~$—", font=ctk.CTkFont(size=13), anchor="w")
-        self.koszt_label.grid(row=0, column=0, sticky="w", padx=12, pady=12)
+        cost_frame = ctk.CTkFrame(right)
+        cost_frame.grid(row=row, column=0, sticky="ew"); row += 1
+        self.cost_label = ctk.CTkLabel(cost_frame,
+            text="— items  ×  $—  =  ~$—", font=ctk.CTkFont(size=13), anchor="w")
+        self.cost_label.grid(row=0, column=0, sticky="w", padx=12, pady=12)
 
-        # ── Postęp ──
-        sekcja("Postęp", row); row += 1
+        # ── Progress ──
+        section("Progress", row); row += 1
 
-        prog_frame = ctk.CTkFrame(prawa)
+        prog_frame = ctk.CTkFrame(right)
         prog_frame.grid(row=row, column=0, sticky="ew"); row += 1
         prog_frame.grid_columnconfigure(0, weight=1)
 
-        self.postep_bar = ctk.CTkProgressBar(prog_frame)
-        self.postep_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
-        self.postep_bar.set(0)
-        self.postep_label = ctk.CTkLabel(prog_frame, text="Gotowy", anchor="w")
-        self.postep_label.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 12))
+        self.progress_bar = ctk.CTkProgressBar(prog_frame)
+        self.progress_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
+        self.progress_bar.set(0)
+        self.progress_label = ctk.CTkLabel(prog_frame, text="Ready", anchor="w")
+        self.progress_label.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 12))
 
-        # ── Przyciski ──
-        sekcja("Akcje", row); row += 1
+        # ── Actions ──
+        section("Actions", row); row += 1
 
-        btn_frame = ctk.CTkFrame(prawa, fg_color="transparent")
-        btn_frame.grid(row=row, column=0, sticky="ew"); row += 1
+        actions_frame = ctk.CTkFrame(right, fg_color="transparent")
+        actions_frame.grid(row=row, column=0, sticky="ew"); row += 1
 
-        ctk.CTkButton(btn_frame, text="Suchy przebieg (bez kosztów)",
+        ctk.CTkButton(actions_frame, text="Dry Run (no API calls / cost preview)",
                       height=38, fg_color="#2e86c1", hover_color="#1a5276",
-                      command=self._suchy_przebieg).pack(fill="x", pady=3)
+                      command=self._dry_run).pack(fill="x", pady=3)
 
         self.start_btn = ctk.CTkButton(
-            btn_frame, text="▶  START — Generuj obrazy",
+            actions_frame, text="▶  START — Generate Images",
             height=48, font=ctk.CTkFont(size=15, weight="bold"),
             fg_color="#1e8449", hover_color="#145a32",
-            command=self._start_generowanie)
+            command=self._start_generation)
         self.start_btn.pack(fill="x", pady=3)
 
         self.stop_btn = ctk.CTkButton(
-            btn_frame, text="■  STOP",
+            actions_frame, text="■  STOP",
             height=38, fg_color="#c0392b", hover_color="#922b21",
-            state="disabled", command=self._stop_generowanie)
+            state="disabled", command=self._stop_generation)
         self.stop_btn.pack(fill="x", pady=3)
 
-        ctk.CTkButton(btn_frame, text="Otwórz folder wyjściowy",
+        ctk.CTkButton(actions_frame, text="Open Output Folder",
                       height=36, fg_color="#7d3c98", hover_color="#6c3483",
-                      command=self._otworz_folder).pack(fill="x", pady=3)
+                      command=self._open_folder).pack(fill="x", pady=3)
 
-    # ── OBRAZ REFERENCYJNY ────────────────────────────────────────────────────
+    # ── REFERENCE IMAGE ───────────────────────────────────────────────────────
 
-    def _przelacz_ref(self):
-        aktywny = self.ref_aktywny_var.get()
-        stan = "normal" if aktywny else "disabled"
-        self.ref_wybierz_btn.configure(state=stan)
-        self.ref_usun_btn.configure(state=stan)
-        self.ref_sila_slider.configure(state=stan)
-        self.ref_entry.configure(state=stan)
+    def _toggle_ref(self):
+        active = self.ref_active_var.get()
+        state = "normal" if active else "disabled"
+        self.ref_choose_btn.configure(state=state)
+        self.ref_remove_btn.configure(state=state)
+        self.ref_strength_slider.configure(state=state)
+        self.ref_entry.configure(state=state)
         self.ref_badge.configure(
-            text="AKTYWNE" if aktywny else "WYŁĄCZONE",
-            text_color="#2ecc71" if aktywny else "#7f8c8d"
+            text="ACTIVE" if active else "DISABLED",
+            text_color="#2ecc71" if active else "#7f8c8d"
         )
 
-    def _wybierz_ref_obraz(self):
-        sciezka = filedialog.askopenfilename(
-            title="Wybierz obraz referencyjny",
+    def _choose_ref_image(self):
+        path = filedialog.askopenfilename(
+            title="Choose reference image",
             filetypes=[
-                ("Obrazy", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
-                ("Wszystkie", "*.*")
+                ("Images", "*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
+                ("All files", "*.*")
             ]
         )
-        if not sciezka:
+        if not path:
             return
-        self._ref_image_path = Path(sciezka)
-        self.ref_sciezka_var.set(sciezka)
-        self._aktualizuj_podglad_ref(sciezka)
+        self._ref_image_path = Path(path)
+        self.ref_path_var.set(path)
+        self._update_ref_preview(path)
 
-    def _aktualizuj_podglad_ref(self, sciezka: str):
+    def _update_ref_preview(self, path: str):
         try:
-            img = Image.open(sciezka)
+            img = Image.open(path)
             self._ref_photo = ctk.CTkImage(light_image=img, dark_image=img, size=(86, 86))
-            self.ref_podglad_label.configure(image=self._ref_photo, text="")
+            self.ref_preview_label.configure(image=self._ref_photo, text="")
         except Exception:
-            self.ref_podglad_label.configure(image=None, text="Błąd\nobrazu")
+            self.ref_preview_label.configure(image=None, text="Load\nerror")
 
-    def _usun_ref_obraz(self):
+    def _remove_ref_image(self):
         self._ref_image_path = None
-        self.ref_sciezka_var.set("")
+        self.ref_path_var.set("")
         self._ref_photo = None
-        self.ref_podglad_label.configure(image=None, text="Brak\nobrazu")
+        self.ref_preview_label.configure(image=None, text="No\nimage")
 
-    def _ref_sila_zmiana(self, val):
-        self.ref_sila_label.configure(text=f"{int(val)}%")
+    def _ref_strength_changed(self, val):
+        self.ref_strength_label.configure(text=f"{int(val)}%")
 
-    # ── LOGIKA PROMPTU ────────────────────────────────────────────────────────
+    # ── PROMPT LOGIC ──────────────────────────────────────────────────────────
 
     def _sync_template_editor(self):
-        if self.wlasny_prompt_var.get():
+        if self.custom_prompt_var.get():
             return
-        typ = self.typ_var.get()
+        asset_type = self.type_var.get()
         self.prompt_text.delete("0.0", "end")
-        self.prompt_text.insert("0.0", PROMPT_TEMPLATES.get(typ, ""))
+        self.prompt_text.insert("0.0", PROMPT_TEMPLATES.get(asset_type, ""))
 
-    def _zmiana_typu(self, val):
+    def _type_changed(self, val):
         self._sync_template_editor()
-        self._aktualizuj_koszt()
+        self._update_cost()
 
-    def _zmiana_preset(self, val):
-        self._aktualizuj_koszt()
+    def _preset_changed(self, val):
+        self._update_cost()
 
-    def _przelacz_tryb_promptu(self):
-        wlasny = self.wlasny_prompt_var.get()
-        if wlasny:
+    def _toggle_custom_prompt(self):
+        custom = self.custom_prompt_var.get()
+        if custom:
             self.prompt_info.configure(
-                text="Tryb własny: wpisz dowolny prompt. "
-                     "{nazwa} = nazwa z listy,  {styl} = wybrany preset stylu.")
-            self.zapisz_template_btn.configure(state="disabled")
+                text="Custom mode: write any prompt. "
+                     "{name} = item name from list,  {style} = selected style preset.")
+            self.save_template_btn.configure(state="disabled")
             self.reset_template_btn.configure(state="disabled")
             self.prompt_text.delete("0.0", "end")
             self.prompt_text.insert("0.0",
-                "{styl}, a character called '{nazwa}', full body, white background")
+                "{style}, a character called '{name}', full body, white background")
         else:
             self.prompt_info.configure(
-                text="Edytujesz template dla wybranego typu. "
-                     "{nazwa} = nazwa z listy,  {styl} = preset stylu.")
-            self.zapisz_template_btn.configure(state="normal")
+                text="Editing template for selected type. "
+                     "{name} = item name from list,  {style} = style preset.")
+            self.save_template_btn.configure(state="normal")
             self.reset_template_btn.configure(state="normal")
             self._sync_template_editor()
 
-    def _zapisz_template(self):
-        typ = self.typ_var.get()
-        nowy = self.prompt_text.get("0.0", "end").strip()
-        if not nowy:
-            messagebox.showwarning("Pusty prompt", "Wpisz treść template.")
+    def _save_template(self):
+        asset_type = self.type_var.get()
+        new_template = self.prompt_text.get("0.0", "end").strip()
+        if not new_template:
+            messagebox.showwarning("Empty prompt", "Enter template content before saving.")
             return
-        PROMPT_TEMPLATES[typ] = nowy
-        self._log(f"Template '{typ}' zaktualizowany.", "zielony")
+        PROMPT_TEMPLATES[asset_type] = new_template
+        self._log(f"Template '{asset_type}' updated.", "green")
 
     def _reset_template(self):
-        domyslne = {
-            "Przeciwnik": (
-                "{styl}, enemy creature called '{nazwa}', menacing and threatening, "
+        defaults = {
+            "Enemy": (
+                "{style}, enemy creature called '{name}', menacing and threatening, "
                 "full body view, centered composition, suitable for enemy in RPG game"
             ),
             "Item": (
-                "{styl}, game item '{nazwa}', iconic and clear, "
-                "centered composition, suitable for inventory icon in RPG game"
+                "{style}, game item '{name}', iconic and clear, "
+                "centered composition, suitable for inventory icon"
             ),
             "Boss": (
-                "{styl}, massive boss enemy called '{nazwa}', extremely detailed, "
-                "imposing and powerful, full body view, centered composition, "
-                "boss monster for RPG game"
+                "{style}, massive boss enemy called '{name}', extremely detailed, "
+                "imposing and powerful, full body view, centered composition, boss monster"
             ),
             "NPC": (
-                "{styl}, NPC character called '{nazwa}', friendly or neutral expression, "
-                "full body view, centered composition, RPG game character"
+                "{style}, NPC character called '{name}', friendly or neutral expression, "
+                "full body view, centered composition, character design"
             ),
+            "Character": (
+                "{style}, character called '{name}', "
+                "full body view, centered composition, detailed character design"
+            ),
+            "Environment": (
+                "{style}, environment scene '{name}', "
+                "wide atmospheric composition, detailed background art"
+            ),
+            "UI Element": (
+                "{style}, UI element '{name}', "
+                "clean design, interface style, icon or button"
+            ),
+            "Custom": "{style}, '{name}'",
         }
-        typ = self.typ_var.get()
-        PROMPT_TEMPLATES[typ] = domyslne.get(typ, "")
+        asset_type = self.type_var.get()
+        PROMPT_TEMPLATES[asset_type] = defaults.get(asset_type, "")
         self._sync_template_editor()
-        self._log(f"Template '{typ}' zresetowany.", "zolty")
+        self._log(f"Template '{asset_type}' reset to default.", "yellow")
 
-    # ── POZOSTAŁA LOGIKA ──────────────────────────────────────────────────────
+    # ── HELPERS ───────────────────────────────────────────────────────────────
 
-    def _log(self, tekst: str, kolor: str = None):
+    def _log(self, text: str, color: str = None):
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", tekst + "\n")
-        if kolor:
+        self.log_text.insert("end", text + "\n")
+        if color:
             start = self.log_text.index("end - 2 lines linestart")
             end = self.log_text.index("end - 1 chars")
-            self.log_text.tag_add(kolor, start, end)
-            self.log_text.tag_config("zielony", foreground="#2ecc71")
-            self.log_text.tag_config("czerwony", foreground="#e74c3c")
-            self.log_text.tag_config("zolty", foreground="#f39c12")
-            self.log_text.tag_config("niebieski", foreground="#3498db")
+            self.log_text.tag_add(color, start, end)
+            self.log_text.tag_config("green", foreground="#2ecc71")
+            self.log_text.tag_config("red", foreground="#e74c3c")
+            self.log_text.tag_config("yellow", foreground="#f39c12")
+            self.log_text.tag_config("blue", foreground="#3498db")
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
-    def _wyczysc_log(self):
+    def _clear_log(self):
         self.log_text.configure(state="normal")
         self.log_text.delete("0.0", "end")
         self.log_text.configure(state="disabled")
@@ -592,186 +633,193 @@ class GeneratorApp(ctk.CTk):
     def _toggle_api_key(self):
         if self.api_entry.cget("show") == "*":
             self.api_entry.configure(show="")
-            self.pokaz_key_btn.configure(text="Ukryj")
+            self.show_key_btn.configure(text="Hide")
         else:
             self.api_entry.configure(show="*")
-            self.pokaz_key_btn.configure(text="Pokaz")
+            self.show_key_btn.configure(text="Show")
 
-    def _webp_zmiana(self, val):
+    def _webp_quality_changed(self, val):
         self.webp_label.configure(text=str(int(val)))
 
-    def _wybierz_folder(self):
-        folder = filedialog.askdirectory(title="Wybierz folder wyjściowy")
+    def _choose_folder(self):
+        folder = filedialog.askdirectory(title="Choose output folder")
         if folder:
             self.folder_var.set(folder)
 
-    def _otworz_folder(self):
+    def _open_folder(self):
         folder = Path(self.folder_var.get())
         folder.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(folder))
+        system = platform.system()
+        try:
+            if system == "Windows":
+                os.startfile(str(folder))
+            elif system == "Darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as e:
+            self._log(f"Could not open folder: {e}", "yellow")
 
-    def _wyczysc_liste(self):
-        self.lista_text.delete("0.0", "end")
-        self._aktualizuj_koszt()
+    def _clear_list(self):
+        self.list_text.delete("0.0", "end")
+        self._update_cost()
 
-    def _wczytaj_txt(self):
-        sciezka = filedialog.askopenfilename(
-            title="Wybierz plik TXT",
-            filetypes=[("Pliki tekstowe", "*.txt"), ("Wszystkie", "*.*")]
+    def _load_txt(self):
+        path = filedialog.askopenfilename(
+            title="Choose TXT file",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")]
         )
-        if sciezka:
-            with open(sciezka, encoding="utf-8") as f:
-                self.lista_text.delete("0.0", "end")
-                self.lista_text.insert("0.0", f.read())
-            self._aktualizuj_koszt()
+        if path:
+            with open(path, encoding="utf-8") as f:
+                self.list_text.delete("0.0", "end")
+                self.list_text.insert("0.0", f.read())
+            self._update_cost()
 
-    def _wczytaj_json(self):
-        sciezka = filedialog.askopenfilename(
-            title="Wybierz plik JSON",
-            filetypes=[("Pliki JSON", "*.json"), ("Wszystkie", "*.*")]
+    def _load_json(self):
+        path = filedialog.askopenfilename(
+            title="Choose JSON file",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")]
         )
-        if not sciezka:
+        if not path:
             return
         try:
-            with open(sciezka, encoding="utf-8") as f:
-                dane = json.load(f)
-            linie = []
-            for wpis in dane:
-                if isinstance(wpis, str):
-                    linie.append(wpis)
-                elif isinstance(wpis, dict):
-                    nazwa = wpis.get("nazwa", wpis.get("name", ""))
-                    opis = wpis.get("opis", wpis.get("description", ""))
-                    linie.append(f"{nazwa}  # {opis}" if opis else nazwa)
-            self.lista_text.delete("0.0", "end")
-            self.lista_text.insert("0.0", "\n".join(linie))
-            self._aktualizuj_koszt()
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            lines = []
+            for entry in data:
+                if isinstance(entry, str):
+                    lines.append(entry)
+                elif isinstance(entry, dict):
+                    name = entry.get("name", entry.get("nazwa", ""))
+                    desc = entry.get("description", entry.get("opis", ""))
+                    lines.append(f"{name}  # {desc}" if desc else name)
+            self.list_text.delete("0.0", "end")
+            self.list_text.insert("0.0", "\n".join(lines))
+            self._update_cost()
         except Exception as e:
-            messagebox.showerror("Błąd", f"Nie można wczytać JSON:\n{e}")
+            messagebox.showerror("Error", f"Failed to load JSON:\n{e}")
 
-    def _pobierz_liste(self) -> list[dict]:
-        wynik = []
-        for linia in self.lista_text.get("0.0", "end").splitlines():
-            linia = linia.strip()
-            if not linia or linia.startswith("#"):
+    def _get_list(self) -> list[dict]:
+        items = []
+        for line in self.list_text.get("0.0", "end").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
                 continue
-            if "  #" in linia:
-                nazwa, opis = linia.split("  #", 1)
-                wynik.append({"nazwa": nazwa.strip(), "opis": opis.strip()})
+            if "  #" in line:
+                name, desc = line.split("  #", 1)
+                items.append({"name": name.strip(), "desc": desc.strip()})
             else:
-                wynik.append({"nazwa": linia, "opis": ""})
-        return wynik
+                items.append({"name": line, "desc": ""})
+        return items
 
-    def _aktualizuj_koszt(self, *_):
-        n = len(self._pobierz_liste())
-        k = KOSZT.get(self.jakosc_var.get(), 0.042)
-        self.koszt_label.configure(
-            text=f"{n} pozycji  ×  ${k:.3f}  =  ~${n * k:.2f} USD")
+    def _update_cost(self, *_):
+        n = len(self._get_list())
+        cost = COST_TABLE.get(self.quality_var.get(), 0.042)
+        self.cost_label.configure(
+            text=f"{n} items  ×  ${cost:.3f}  =  ~${n * cost:.2f} USD")
 
-    def _zbuduj_prompt(self, nazwa: str, opis: str) -> str:
+    def _build_prompt(self, name: str, desc: str) -> str:
         preset = self.preset_var.get()
-        styl_extra = self.styl_extra_var.get().strip()
+        style_extra = self.style_extra_var.get().strip()
 
-        if preset == "Wlasny":
-            styl = styl_extra
+        if preset == "Custom":
+            style = style_extra
         else:
-            styl = STYLE_PRESETS.get(preset, "")
-            if styl_extra:
-                styl = f"{styl}, {styl_extra}"
+            style = STYLE_PRESETS.get(preset, "")
+            if style_extra:
+                style = f"{style}, {style_extra}"
 
-        # Jeśli obraz ref aktywny — dopisz info do promptu
-        if self.ref_aktywny_var.get() and self._ref_image_path:
-            sila = int(self.ref_sila_var.get())
-            if sila >= 80:
-                styl = f"{styl}, closely matching the style, colors and atmosphere of the reference image"
-            elif sila >= 50:
-                styl = f"{styl}, inspired by the style and color palette of the reference image"
+        if self.ref_active_var.get() and self._ref_image_path:
+            strength = int(self.ref_strength_var.get())
+            if strength >= 80:
+                style = f"{style}, closely matching the style, colors and atmosphere of the reference image"
+            elif strength >= 50:
+                style = f"{style}, inspired by the style and color palette of the reference image"
             else:
-                styl = f"{styl}, loosely inspired by the reference image style"
+                style = f"{style}, loosely inspired by the reference image style"
 
-        szablon = self.prompt_text.get("0.0", "end").strip()
-        if not szablon:
-            typ = self.typ_var.get()
-            szablon = PROMPT_TEMPLATES.get(typ, "{styl}, '{nazwa}'")
+        template = self.prompt_text.get("0.0", "end").strip()
+        if not template:
+            asset_type = self.type_var.get()
+            template = PROMPT_TEMPLATES.get(asset_type, "{style}, '{name}'")
 
-        prompt = szablon.format(styl=styl, nazwa=nazwa)
-        if opis and "{opis}" not in szablon:
-            prompt += f", {opis}"
+        prompt = template.format(style=style, name=name)
+        if desc and "{desc}" not in template:
+            prompt += f", {desc}"
         return prompt
 
-    def _nazwa_do_pliku(self, nazwa: str) -> str:
-        for z in ' /\\:*?"<>|':
-            nazwa = nazwa.replace(z, "_")
-        return nazwa.lower()
+    def _name_to_filename(self, name: str) -> str:
+        for ch in ' /\\:*?"<>|':
+            name = name.replace(ch, "_")
+        return name.lower()
 
-    # ── SUCHY PRZEBIEG ────────────────────────────────────────────────────────
+    # ── DRY RUN ───────────────────────────────────────────────────────────────
 
-    def _suchy_przebieg(self):
-        lista = self._pobierz_liste()
-        if not lista:
-            messagebox.showwarning("Pusta lista", "Wpisz nazwy w polu listy.")
+    def _dry_run(self):
+        items = self._get_list()
+        if not items:
+            messagebox.showwarning("Empty list", "Enter names in the list field.")
             return
-        self._wyczysc_log()
-        self._log("=== SUCHY PRZEBIEG — brak wysyłania requestów ===\n", "niebieski")
+        self._clear_log()
+        self._log("=== DRY RUN — no API calls made ===\n", "blue")
 
-        tryb = "images.edit (z obrazem ref)" if (
-            self.ref_aktywny_var.get() and self._ref_image_path) else "images.generate"
-        self._log(f"Tryb API: {tryb}", "zolty")
-        if self.ref_aktywny_var.get() and self._ref_image_path:
-            self._log(f"Obraz ref: {self._ref_image_path}", "zolty")
-            self._log(f"Siła stylu: {self.ref_sila_var.get()}%\n", "zolty")
+        use_ref = self.ref_active_var.get() and self._ref_image_path
+        api_mode = "images.edit (with reference image)" if use_ref else "images.generate"
+        self._log(f"API mode: {api_mode}", "yellow")
+        if use_ref:
+            self._log(f"Reference: {self._ref_image_path}", "yellow")
+            self._log(f"Style strength: {self.ref_strength_var.get()}%\n", "yellow")
 
         folder = Path(self.folder_var.get())
-        for i, wpis in enumerate(lista, 1):
-            prompt = self._zbuduj_prompt(wpis["nazwa"], wpis["opis"])
-            plik = self._nazwa_do_pliku(wpis["nazwa"]) + ".webp"
-            self._log(f"[{i:3}/{len(lista)}] {wpis['nazwa']}")
-            self._log(f"         Plik:   {folder / plik}")
+        for i, item in enumerate(items, 1):
+            prompt = self._build_prompt(item["name"], item["desc"])
+            filename = self._name_to_filename(item["name"]) + ".webp"
+            self._log(f"[{i:3}/{len(items)}] {item['name']}")
+            self._log(f"         File:   {folder / filename}")
             self._log(f"         Prompt: {prompt[:120]}...")
 
-        n = len(lista)
-        k = KOSZT.get(self.jakosc_var.get(), 0.042)
-        self._log(f"\nEstymowany koszt: {n} × ${k:.3f} = ~${n * k:.2f} USD", "zolty")
+        n = len(items)
+        cost = COST_TABLE.get(self.quality_var.get(), 0.042)
+        self._log(f"\nEstimated cost: {n} × ${cost:.3f} = ~${n * cost:.2f} USD", "yellow")
 
-    # ── GENEROWANIE ───────────────────────────────────────────────────────────
+    # ── GENERATION ────────────────────────────────────────────────────────────
 
-    def _start_generowanie(self):
+    def _start_generation(self):
         api_key = self.api_key_var.get().strip()
         if not api_key:
-            messagebox.showerror("Brak klucza API", "Wpisz klucz OpenAI API.")
+            messagebox.showerror("Missing API key", "Enter your OpenAI API key.")
             return
-        lista = self._pobierz_liste()
-        if not lista:
-            messagebox.showwarning("Pusta lista", "Wpisz nazwy w polu listy.")
+        items = self._get_list()
+        if not items:
+            messagebox.showwarning("Empty list", "Enter names in the list field.")
             return
-        if self.ref_aktywny_var.get() and not self._ref_image_path:
-            messagebox.showwarning("Brak obrazu", "Zaznaczono obraz referencyjny, ale nie wybrano pliku.")
+        if self.ref_active_var.get() and not self._ref_image_path:
+            messagebox.showwarning("No reference image",
+                "Reference image is enabled but no file was selected.")
             return
 
-        self.generowanie_aktywne = True
+        self.generation_active = True
         self._stop_flag = False
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.postep_bar.set(0)
-        self.postep_label.configure(text="Trwa generowanie...")
-        self._wyczysc_log()
+        self.progress_bar.set(0)
+        self.progress_label.configure(text="Generating...")
+        self._clear_log()
 
         threading.Thread(
-            target=self._generuj_wszystko, args=(api_key, lista), daemon=True
+            target=self._generate_all, args=(api_key, items), daemon=True
         ).start()
 
-    def _stop_generowanie(self):
+    def _stop_generation(self):
         self._stop_flag = True
-        self._log("Zatrzymywanie po bieżącym obrazie...", "zolty")
+        self._log("Stopping after current image...", "yellow")
 
-    def _generuj_obraz(self, client: OpenAI, prompt: str) -> bytes:
-        """Generuje obraz — z obrazem referencyjnym lub bez."""
-        rozmiar = self.rozmiar_var.get()
-        jakosc = self.jakosc_var.get()
-        uzyj_ref = self.ref_aktywny_var.get() and self._ref_image_path
+    def _generate_image(self, client: OpenAI, prompt: str) -> bytes:
+        size = self.size_var.get()
+        quality = self.quality_var.get()
+        use_ref = self.ref_active_var.get() and self._ref_image_path
 
-        if uzyj_ref:
-            # Konwertuj do PNG w tymczasowym pliku — OpenAI SDK wymaga prawdziwego file object
+        if use_ref:
             tmp_path = Path(self._ref_image_path).parent / "_ref_tmp.png"
             img_ref = Image.open(self._ref_image_path).convert("RGBA")
             img_ref.save(tmp_path, format="PNG")
@@ -781,8 +829,8 @@ class GeneratorApp(ctk.CTk):
                     model="gpt-image-1",
                     image=f,
                     prompt=prompt,
-                    size=rozmiar,
-                    quality=jakosc,
+                    size=size,
+                    quality=quality,
                     n=1,
                 )
             try:
@@ -793,90 +841,90 @@ class GeneratorApp(ctk.CTk):
             response = client.images.generate(
                 model="gpt-image-1",
                 prompt=prompt,
-                size=rozmiar,
-                quality=jakosc,
+                size=size,
+                quality=quality,
                 n=1,
             )
 
         b64 = response.data[0].b64_json
         return base64.b64decode(b64)
 
-    def _generuj_wszystko(self, api_key: str, lista: list[dict]):
+    def _generate_all(self, api_key: str, items: list[dict]):
         client = OpenAI(api_key=api_key)
         folder = Path(self.folder_var.get())
         folder.mkdir(parents=True, exist_ok=True)
-        webp_jakosc = int(self.webp_var.get())
-        opoznienie = float(self.opoznienie_var.get())
-        pomij = self.pomij_var.get()
-        uzyj_ref = self.ref_aktywny_var.get() and self._ref_image_path
+        webp_quality = int(self.webp_var.get())
+        delay = float(self.delay_var.get())
+        skip_existing = self.skip_existing_var.get()
+        use_ref = self.ref_active_var.get() and self._ref_image_path
 
-        sukces = bledy = pominiete = 0
-        n = len(lista)
+        success = errors = skipped = 0
+        n = len(items)
 
-        self._log(f"Folder: {folder}", "niebieski")
-        tryb = f"z obrazem ref ({self._ref_image_path.name}, {self.ref_sila_var.get()}%)" if uzyj_ref else "bez ref"
-        self._log(f"Generowanie {n} obrazów — {tryb}\n")
+        self._log(f"Output folder: {folder}", "blue")
+        ref_info = f"with reference ({self._ref_image_path.name}, {self.ref_strength_var.get()}%)" if use_ref else "no reference"
+        self._log(f"Generating {n} images — {ref_info}\n")
 
-        for i, wpis in enumerate(lista, 1):
+        for i, item in enumerate(items, 1):
             if self._stop_flag:
-                self._log("Zatrzymano przez użytkownika.", "zolty")
+                self._log("Stopped by user.", "yellow")
                 break
 
-            nazwa = wpis["nazwa"]
-            plik_nazwa = self._nazwa_do_pliku(nazwa) + ".webp"
-            sciezka = folder / plik_nazwa
+            name = item["name"]
+            filename = self._name_to_filename(name) + ".webp"
+            filepath = folder / filename
 
-            self.after(0, lambda p=i/n, l=f"[{i}/{n}] {nazwa}": self._set_postep(p, l))
+            self.after(0, lambda p=i/n, l=f"[{i}/{n}] {name}": self._set_progress(p, l))
 
-            if pomij and sciezka.exists() and sciezka.stat().st_size > 1024:
-                self._log(f"[{i:3}/{n}] {nazwa}  →  POMINIETO ({sciezka.stat().st_size // 1024} KB)", "zolty")
-                pominiete += 1
+            if skip_existing and filepath.exists() and filepath.stat().st_size > 1024:
+                self._log(f"[{i:3}/{n}] {name}  →  SKIPPED ({filepath.stat().st_size // 1024} KB)", "yellow")
+                skipped += 1
                 continue
 
-            prompt = self._zbuduj_prompt(nazwa, wpis["opis"])
-            self._log(f"[{i:3}/{n}] {nazwa}  →  generowanie...")
+            prompt = self._build_prompt(name, item["desc"])
+            self._log(f"[{i:3}/{n}] {name}  →  generating...")
 
             try:
-                dane_png = self._generuj_obraz(client, prompt)
-                img = Image.open(io.BytesIO(dane_png))
-                img.save(sciezka, "WEBP", quality=webp_jakosc, method=6)
-                kb = sciezka.stat().st_size // 1024
-                self._log(f"[{i:3}/{n}] {nazwa}  →  OK  ({kb} KB)", "zielony")
-                sukces += 1
+                png_data = self._generate_image(client, prompt)
+                img = Image.open(io.BytesIO(png_data))
+                img.save(filepath, "WEBP", quality=webp_quality, method=6)
+                kb = filepath.stat().st_size // 1024
+                self._log(f"[{i:3}/{n}] {name}  →  OK  ({kb} KB)", "green")
+                success += 1
             except Exception as e:
                 import traceback
-                self._log(f"[{i:3}/{n}] {nazwa}  →  BŁĄD: {e}", "czerwony")
-                self._log(f"         Szczegóły: {traceback.format_exc().splitlines()[-2]}", "czerwony")
-                bledy += 1
+                self._log(f"[{i:3}/{n}] {name}  →  ERROR: {e}", "red")
+                self._log(f"         Details: {traceback.format_exc().splitlines()[-2]}", "red")
+                errors += 1
 
             if i < n and not self._stop_flag:
-                time.sleep(opoznienie)
+                time.sleep(delay)
 
         self._log(
-            f"\n{'='*40}\nGotowe!\n"
-            f"  Wygenerowano: {sukces}\n"
-            f"  Pominieto:    {pominiete}\n"
-            f"  Błędy:        {bledy}\n",
-            "niebieski" if bledy == 0 else "zolty"
+            f"\n{'='*40}\nDone!\n"
+            f"  Generated: {success}\n"
+            f"  Skipped:   {skipped}\n"
+            f"  Errors:    {errors}\n",
+            "blue" if errors == 0 else "yellow"
         )
-        self.after(0, self._koniec_generowania, sukces, bledy)
+        self.after(0, self._generation_done, success, errors)
 
-    def _set_postep(self, wartosc: float, tekst: str):
-        self.postep_bar.set(wartosc)
-        self.postep_label.configure(text=tekst)
+    def _set_progress(self, value: float, text: str):
+        self.progress_bar.set(value)
+        self.progress_label.configure(text=text)
 
-    def _koniec_generowania(self, sukces: int, bledy: int):
-        self.generowanie_aktywne = False
+    def _generation_done(self, success: int, errors: int):
+        self.generation_active = False
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
-        self.postep_bar.set(1.0)
-        self.postep_label.configure(
-            text=f"Gotowe! Wygenerowano: {sukces}" + (f"  |  Błędy: {bledy}" if bledy else ""))
-        if bledy == 0 and sukces > 0:
-            messagebox.showinfo("Gotowe!", f"Wygenerowano {sukces} obrazów.")
+        self.progress_bar.set(1.0)
+        self.progress_label.configure(
+            text=f"Done! Generated: {success}" + (f"  |  Errors: {errors}" if errors else ""))
+        if errors == 0 and success > 0:
+            messagebox.showinfo("Done!", f"Successfully generated {success} images.")
 
 
-# ─── URUCHOMIENIE ─────────────────────────────────────────────────────────────
+# ─── ENTRY POINT ─────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     app = GeneratorApp()
