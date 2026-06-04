@@ -5,6 +5,8 @@ A desktop GUI tool for batch-generating images using OpenAI's **GPT Image 1** mo
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![OpenAI](https://img.shields.io/badge/API-GPT--Image--1-green)
 
+![Screenshot](screenshot.webp)
+
 ---
 
 ## What it does
